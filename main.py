@@ -1,11 +1,11 @@
 # -*- coding: utf-8 -*-
 """
-🐻 몬치치 올인원 메모지 (MONCHHICHI ALL-IN-ONE MEMO)  v1.0.0
+🐻 몬치치 올인원 메모지 (MONCHHICHI ALL-IN-ONE MEMO)  v1.1.0
 ------------------------------------------------------------------
 베비치치(몬치치) + 흰 헬로키티 후드 테마의 윈도우 데스크톱 메모 위젯.
 
 · 프레임리스 · 둥근 모서리 · 반투명 · 투명도 60~100% 조절 · 항상 위 고정
-· 메모 / 할 일(체크리스트) / 디데이·시간 알림
+· 메모 / 할 일(체크리스트) / 캘린더(월간 달력 + 날짜별 메모) / 디데이·시간 알림
 · %APPDATA%/MonchhichiMemo/data.json 자동 저장 (750ms 디바운스 + 구조 변경 시 즉시 저장)
 · 시스템 트레이(더블클릭 복원 · 새 메모 · 종료)
 
@@ -20,7 +20,7 @@ import json
 import os
 import sys
 import uuid
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from PySide6.QtCore import QPoint, QPointF, QRectF, QSize, Qt, QTime, QTimer, Signal
@@ -46,12 +46,14 @@ from PySide6.QtWidgets import (
     QDialogButtonBox,
     QFrame,
     QGraphicsDropShadowEffect,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QMenu,
     QScrollArea,
     QSizeGrip,
+    QSizePolicy,
     QStackedWidget,
     QSystemTrayIcon,
     QTextEdit,
@@ -63,7 +65,8 @@ from PySide6.QtWidgets import (
 
 APP_NAME = "몬치치 올인원 메모지"
 APP_SLUG = "MonchhichiMemo"
-VERSION = "1.0.0"
+VERSION = "1.1.0"
+DEFAULT_TITLE = "yooyoomemo"  # 헤더에 표시되는 메모지 이름
 
 # --- 팔레트: 누런 버터/아이보리 금지 · 맑은 베이비핑크 · 순백 · 포인트 레드 ---
 TEXT_DARK = "#3A2424"
@@ -72,6 +75,9 @@ TEXT_MUTED = "#B49AA0"
 RED = "#C82333"
 RED_SOFT = "#D63447"
 RED_TINT = "#FBDFE4"
+SAT = "#8E9FBE"  # 토요일 — 핑크 팔레트와 어우러지는 차분한 슬레이트 블루
+
+MIN_W, MIN_H = 360, 460
 
 THEMES = {
     "pink": {
@@ -241,6 +247,21 @@ def icon_chevron(color: str, up: bool = False) -> QIcon:
     path = QPainterPath(QPoint(21, 39) if up else QPoint(21, 26))
     path.lineTo(32, 27 if up else 38)
     path.lineTo(43, 39 if up else 26)
+    p.drawPath(path)
+    p.end()
+    return QIcon(pm)
+
+
+def icon_caret(color: str, left: bool = True, thick: float = 3.8) -> QIcon:
+    """이전 / 다음 달 — 가는 화살표"""
+    pm, p = _canvas()
+    pen = QPen(QColor(color), thick)
+    pen.setCapStyle(Qt.RoundCap)
+    pen.setJoinStyle(Qt.RoundJoin)
+    p.setPen(pen)
+    path = QPainterPath(QPoint(39, 21) if left else QPoint(26, 21))
+    path.lineTo(27 if left else 38, 32)
+    path.lineTo(39 if left else 26, 43)
     p.drawPath(path)
     p.end()
     return QIcon(pm)
@@ -739,6 +760,327 @@ class DDayDialog(QDialog):
 
 
 # ---------------------------------------------------------------------------
+# 달력 — 일요일 시작 6주(42칸) 그리드
+# ---------------------------------------------------------------------------
+WEEKDAYS = ("일", "월", "화", "수", "목", "금", "토")
+CAL_ROWS = 6
+
+
+def shift_month(year: int, month: int, delta: int) -> tuple:
+    idx = year * 12 + (month - 1) + delta
+    return idx // 12, idx % 12 + 1
+
+
+def build_month_days(year: int, month: int) -> list:
+    """해당 월이 들어가는 42칸(6주) 날짜 목록 — 일요일 시작"""
+    first = date(year, month, 1)
+    lead = (first.weekday() + 1) % 7
+    start = first - timedelta(days=lead)
+    return [start + timedelta(days=i) for i in range(7 * CAL_ROWS)]
+
+
+def weekday_name(d: date) -> str:
+    return WEEKDAYS[(d.weekday() + 1) % 7]
+
+
+def heart_path(cx: float, cy: float, s: float) -> QPainterPath:
+    """메모가 저장된 날짜에 찍는 작은 하트"""
+    path = QPainterPath()
+    path.moveTo(cx, cy + s)
+    path.cubicTo(cx - s * 1.7, cy - s * 0.15, cx - s * 0.95, cy - s * 1.45, cx, cy - s * 0.42)
+    path.cubicTo(cx + s * 0.95, cy - s * 1.45, cx + s * 1.7, cy - s * 0.15, cx, cy + s)
+    return path
+
+
+class DayCell(QWidget):
+    """달력 한 칸 — 날짜 숫자 · 오늘 강조 · 선택 테두리 · 메모 하트"""
+
+    clicked = Signal(object)
+
+    def __init__(self, theme: dict, parent=None):
+        super().__init__(parent)
+        self.theme = theme
+        self.day: date | None = None
+        self.in_month = True
+        self.selected = False
+        self.is_today = False
+        self.has_note = False
+        self._hover = False
+        self.setMinimumSize(22, 22)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFocusPolicy(Qt.NoFocus)
+
+    def set_cell(self, day: date, in_month: bool, selected: bool, is_today: bool, has_note: bool):
+        self.day = day
+        self.in_month = in_month
+        self.selected = selected
+        self.is_today = is_today
+        self.has_note = has_note
+        self.setToolTip(day.isoformat())
+        self.update()
+
+    def set_theme(self, theme: dict):
+        self.theme = theme
+        self.update()
+
+    def enterEvent(self, e):
+        self._hover = True
+        self.update()
+
+    def leaveEvent(self, e):
+        self._hover = False
+        self.update()
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.LeftButton and self.day is not None:
+            self.clicked.emit(self.day)
+
+    def paintEvent(self, e):
+        if self.day is None:
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        w, h = self.width(), self.height()
+        wd = (self.day.weekday() + 1) % 7  # 0=일 … 6=토
+        d = max(16.0, min(w - 6.0, h - 6.0, 24.0))
+        top = max(1.0, (h - d) / 2.0)
+        cx = w / 2.0
+        circle = QRectF(cx - d / 2, top, d, d)
+
+        if self.selected:
+            chip = d + 6.0
+            box = QRectF(cx - chip / 2, h / 2 - chip / 2, chip, chip)
+            p.setPen(QPen(QColor(RED), 1.2))
+            p.setBrush(QBrush(QColor(RED_TINT)))
+            p.drawRoundedRect(box, chip / 2.4, chip / 2.4)
+        elif self._hover:
+            chip = d + 6.0
+            p.setPen(Qt.NoPen)
+            p.setBrush(QBrush(QColor(255, 247, 249)))
+            p.drawEllipse(QRectF(cx - chip / 2, h / 2 - chip / 2, chip, chip))
+
+        if self.is_today:
+            p.setPen(Qt.NoPen)
+            p.setBrush(QBrush(QColor(RED)))
+            p.drawEllipse(circle)
+
+        if self.is_today:
+            col = "#FFFFFF"
+        elif self.selected:
+            col = RED
+        elif not self.in_month:
+            col = "#D9C3C8"
+        elif wd == 0:
+            col = RED
+        elif wd == 6:
+            col = SAT
+        else:
+            col = self.theme["text"]
+
+        f = QFont(self.font())
+        f.setPointSizeF(8.5 if d < 26 else 9.0)
+        f.setBold(self.is_today or self.selected or wd in (0, 6))
+        p.setFont(f)
+        p.setPen(QColor(col))
+        p.drawText(circle.adjusted(0, -0.5, 0, -0.5), Qt.AlignCenter, str(self.day.day))
+
+        if self.has_note and self.in_month:
+            p.setPen(Qt.NoPen)
+            p.setBrush(QBrush(QColor(RED)))
+            p.drawPath(heart_path(w - 7.0, h - 7.0, 2.2))
+        p.end()
+
+
+class CalendarPage(QWidget):
+    """월간 달력 + 선택한 날짜의 메모(자동 저장 → data.json calendar_notes)"""
+
+    def __init__(self, state: dict, on_change, parent=None):
+        super().__init__(parent)
+        self.state = state
+        self.on_change = on_change
+        self._loading = False
+        self._notes = state.setdefault("calendar_notes", {})
+        if not isinstance(self._notes, dict):
+            self._notes = {}
+            self.state["calendar_notes"] = self._notes
+
+        today = date.today()
+        self.year, self.month = today.year, today.month
+        try:
+            y, mo = [int(v) for v in str(state.get("cal_month") or "").split("-")[:2]]
+            if 1 <= mo <= 12:
+                self.year, self.month = y, mo
+        except (TypeError, ValueError):
+            pass
+
+        self.selected = today
+        self._cells: list = []
+        self._build_ui()
+        self.refresh_month()
+        restored = None
+        try:
+            restored = datetime.strptime(str(state.get("cal_date") or ""), "%Y-%m-%d").date()
+        except (TypeError, ValueError):
+            restored = None
+        self.select_date(restored or today, notify=False)
+
+    # ---- UI ----
+    def _build_ui(self):
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(13, 10, 13, 10)
+        lay.setSpacing(5)
+
+        nav = QHBoxLayout()
+        nav.setContentsMargins(0, 0, 0, 0)
+        nav.setSpacing(3)
+        self.btn_prev = IconButton(icon_caret(RED, True), "이전 달", 22, 11)
+        self.btn_next = IconButton(icon_caret(RED, False), "다음 달", 22, 11)
+        self.btn_prev.clicked.connect(lambda: self.shift(-1))
+        self.btn_next.clicked.connect(lambda: self.shift(+1))
+
+        self.month_label = QLabel("")
+        self.month_label.setObjectName("calMonthLabel")
+        self.month_label.setAlignment(Qt.AlignCenter)
+
+        self.btn_today = QToolButton()
+        self.btn_today.setText("오늘")
+        self.btn_today.setObjectName("smallButton")
+        self.btn_today.setCursor(Qt.PointingHandCursor)
+        self.btn_today.setFocusPolicy(Qt.NoFocus)
+        self.btn_today.clicked.connect(self.go_today)
+
+        nav.addWidget(self.btn_prev)
+        nav.addWidget(self.month_label, 1)
+        nav.addWidget(self.btn_today)
+        nav.addWidget(self.btn_next)
+        lay.addLayout(nav)
+
+        grid = QGridLayout()
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setHorizontalSpacing(1)
+        grid.setVerticalSpacing(1)
+        self.grid = grid
+        for c, name in enumerate(WEEKDAYS):
+            lab = QLabel(name)
+            lab.setObjectName("calWeekday")
+            lab.setAlignment(Qt.AlignCenter)
+            lab.setFixedHeight(13)
+            color = RED if c == 0 else (SAT if c == 6 else "#BB9AA2")
+            lab.setStyleSheet(f"color:{color}; font-size:9px; font-weight:800;")
+            grid.addWidget(lab, 0, c)
+        for c in range(7):
+            grid.setColumnStretch(c, 1)
+        for r in range(1, CAL_ROWS + 1):
+            grid.setRowStretch(r, 1)
+            for c in range(7):
+                cell = DayCell(THEMES["pink"])
+                cell.clicked.connect(self.select_date)
+                grid.addWidget(cell, r, c)
+                self._cells.append(cell)
+        lay.addLayout(grid, 5)
+
+        self.divider = QFrame()
+        self.divider.setObjectName("calDivider")
+        self.divider.setFixedHeight(1)
+        lay.addWidget(self.divider)
+
+        head = QHBoxLayout()
+        head.setContentsMargins(0, 0, 0, 0)
+        head.setSpacing(6)
+        self.date_label = QLabel("")
+        self.date_label.setObjectName("calDateLabel")
+        self.auto_label = QLabel("자동 저장")
+        self.auto_label.setObjectName("calHintLabel")
+        head.addWidget(self.date_label)
+        head.addStretch(1)
+        head.addWidget(self.auto_label)
+        lay.addLayout(head)
+
+        self.note = QTextEdit()
+        self.note.setObjectName("calNote")
+        self.note.setAcceptRichText(False)
+        self.note.setMinimumHeight(46)
+        self.note.setPlaceholderText(
+            "이 날의 메모나 일정을 적어 두세요.\n저장되면 달력 칸에 작은 하트가 표시돼요."
+        )
+        self.note.textChanged.connect(self._note_changed)
+        lay.addWidget(self.note, 3)
+
+    # ---- 데이터 ----
+    def has_note(self, d: date) -> bool:
+        return bool(str(self._notes.get(d.isoformat(), "")).strip())
+
+    def refresh_month(self):
+        self.month_label.setText(f"{self.year}년 {self.month}월")
+        today = date.today()
+        for cell, d in zip(self._cells, build_month_days(self.year, self.month)):
+            cell.set_cell(
+                d,
+                d.year == self.year and d.month == self.month,
+                d == self.selected,
+                d == today,
+                self.has_note(d),
+            )
+
+    def _refresh_marks(self):
+        for cell in self._cells:
+            if cell.day is None:
+                continue
+            cell.has_note = self.has_note(cell.day)
+            cell.selected = cell.day == self.selected
+            cell.update()
+
+    def _remember(self):
+        self.state["cal_month"] = f"{self.year:04d}-{self.month:02d}"
+        self.state["cal_date"] = self.selected.isoformat()
+
+    def select_date(self, d: date, notify: bool = True):
+        if not isinstance(d, date):
+            return
+        self.selected = d
+        if (d.year, d.month) != (self.year, self.month):
+            self.year, self.month = d.year, d.month
+            self.refresh_month()
+        self._loading = True
+        self.note.setPlainText(self._notes.get(d.isoformat(), ""))
+        self._loading = False
+        self.date_label.setText(f"{d.month}월 {d.day}일 ({weekday_name(d)})")
+        self._refresh_marks()
+        self._remember()
+        if notify:
+            self.on_change(False)
+
+    def shift(self, delta: int):
+        self.year, self.month = shift_month(self.year, self.month, delta)
+        self.refresh_month()
+        self.select_date(date(self.year, self.month, 1))
+
+    def go_today(self):
+        today = date.today()
+        self.year, self.month = today.year, today.month
+        self.refresh_month()
+        self.select_date(today)
+
+    def _note_changed(self):
+        if self._loading:
+            return
+        key = self.selected.isoformat()
+        text = self.note.toPlainText()
+        if text.strip():
+            self._notes[key] = text
+        else:
+            self._notes.pop(key, None)
+        self.state["calendar_notes"] = self._notes
+        self._refresh_marks()
+        self.on_change(False)
+
+    def set_theme(self, theme: dict):
+        for cell in self._cells:
+            cell.set_theme(theme)
+
+
+# ---------------------------------------------------------------------------
 # 메모 창
 # ---------------------------------------------------------------------------
 class NoteWidget(QWidget):
@@ -753,11 +1095,13 @@ class NoteWidget(QWidget):
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WA_DeleteOnClose, False)
         self.setWindowTitle(APP_NAME)
-        self.setMinimumSize(330, 320)
+        self.setMinimumSize(MIN_W, MIN_H)
 
         self.store = store
         self.ctrl = ctrl
         self.state = state
+        if self.state.get("title") in (None, "", "몬치치 메모지"):
+            self.state["title"] = DEFAULT_TITLE
         self._drag_pos: QPoint | None = None
         self._rolled = bool(state.get("rolled", False))
         _g = state.get("geometry")
@@ -803,7 +1147,7 @@ class NoteWidget(QWidget):
         self.header.setFixedHeight(self.HEADER_H)
         hl = QHBoxLayout(self.header)
         hl.setContentsMargins(0, 0, 0, 0)
-        hl.setSpacing(5)
+        hl.setSpacing(4)
 
         self.badge = QLabel()
         self.badge.setFixedSize(30, 30)
@@ -812,20 +1156,21 @@ class NoteWidget(QWidget):
 
         tbox = QVBoxLayout()
         tbox.setSpacing(0)
-        self.title = QLabel(self.state.get("title") or "몬치치 메모지")
+        self.title = QLabel(self.state.get("title") or DEFAULT_TITLE)
         self.title.setObjectName("titleLabel")
         self.subtitle = QLabel("MONCHHICHI  ·  ALL IN ONE")
         self.subtitle.setObjectName("subtitleLabel")
         tbox.addWidget(self.title)
         tbox.addWidget(self.subtitle)
 
-        self.btn_pin = IconButton(icon_pin(RED), "항상 위에 고정", 26, 16)
+        self.btn_pin = IconButton(icon_pin(RED), "항상 위에 고정", 24, 15)
         self.btn_pin.setCheckable(True)
         self.btn_pin.setChecked(bool(self.state.get("always_on_top", True)))
         self.btn_pin.setIcon(icon_pin(RED, True) if self.btn_pin.isChecked() else icon_pin("#C0A2A9", False))
         self.btn_pin.toggled.connect(self._toggle_pin)
 
         self.opacity = OpacitySlider(int(self.state.get("opacity", 100)))
+        self.opacity.setFixedWidth(58)
         self.opacity.valueChanged.connect(self._change_opacity)
 
         self.btn_new = IconButton(icon_plus(RED), "새 메모 창")
@@ -862,7 +1207,7 @@ class NoteWidget(QWidget):
         self.tab_group = QButtonGroup(self)
         self.tab_group.setExclusive(True)
         self.tab_buttons = []
-        for i, label in enumerate(("메모", "할 일", "디데이")):
+        for i, label in enumerate(("메모", "할 일", "캘린더", "디데이")):
             b = QToolButton()
             b.setText(label)
             b.setCheckable(True)
@@ -878,6 +1223,7 @@ class NoteWidget(QWidget):
         self.stack = QStackedWidget()
         self.stack.addWidget(self._build_memo_page())
         self.stack.addWidget(self._build_todo_page())
+        self.stack.addWidget(self._build_calendar_page())
         self.stack.addWidget(self._build_dday_page())
         bl.addWidget(self.stack, 1)
         root.addWidget(self.body, 1)
@@ -887,7 +1233,7 @@ class NoteWidget(QWidget):
         self.grip.setStyleSheet("background: transparent;")
         self.grip.raise_()
 
-        idx = {"memo": 0, "todo": 1, "dday": 2}.get(self.state.get("tab", "memo"), 0)
+        idx = {"memo": 0, "todo": 1, "cal": 2, "dday": 3}.get(self.state.get("tab", "memo"), 0)
         self.tab_buttons[idx].setChecked(True)
         self.stack.setCurrentIndex(idx)
 
@@ -1016,6 +1362,22 @@ class NoteWidget(QWidget):
         self._rebuild_todos()
         return page
 
+    def _build_calendar_page(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(0, 0, 0, 0)
+        card = QFrame()
+        card.setObjectName("card")
+        cl = QVBoxLayout(card)
+        cl.setContentsMargins(0, 0, 0, 0)
+        cl.setSpacing(0)
+
+        self.calendar = CalendarPage(self.state, self._touch)
+        cl.addWidget(self.calendar)
+
+        lay.addWidget(card)
+        return page
+
     def _build_dday_page(self) -> QWidget:
         page = QWidget()
         lay = QVBoxLayout(page)
@@ -1068,7 +1430,7 @@ class NoteWidget(QWidget):
             QFrame#card {{
                 background: {t['card']}; border: 1px solid {t['card_border']}; border-radius: 18px;
             }}
-            QLabel#titleLabel {{ color: {t['text']}; font-size: 13px; font-weight: 800; }}
+            QLabel#titleLabel {{ color: {t['text']}; font-size: 12px; font-weight: 800; }}
             QLabel#subtitleLabel {{ color: #C18793; font-size: 8px; font-weight: 700; }}
             QTextEdit#memoEdit {{
                 border: none; background: transparent; color: {t['text']};
@@ -1087,6 +1449,14 @@ class NoteWidget(QWidget):
             }}
             QToolButton#primaryButton:hover {{ background: {RED_SOFT}; }}
             QLabel#progressLabel {{ color: {t['accent']}; font-size: 10.5px; font-weight: 800; }}
+            QLabel#calMonthLabel {{ color: {t['text']}; font-size: 12px; font-weight: 800; }}
+            QLabel#calDateLabel {{ color: {RED}; font-size: 11px; font-weight: 800; }}
+            QLabel#calHintLabel {{ color: #C9AAB1; font-size: 9px; font-weight: 700; }}
+            QFrame#calDivider {{ background: {t['card_border']}; border: none; }}
+            QTextEdit#calNote {{
+                border: none; background: transparent; color: {t['text']}; font-size: 11.5px;
+                selection-background-color: {RED_TINT}; selection-color: {t['text']};
+            }}
             QLineEdit#addInput {{
                 border: 1px dashed {t['card_border']}; border-radius: 9px; background: #FFFDFD;
                 color: {t['text']}; font-size: 11.5px; padding: 6px 9px;
@@ -1104,6 +1474,8 @@ class NoteWidget(QWidget):
         )
         for sw in getattr(self, "swatches", []):
             sw.setChecked(sw.key == self.state.get("theme", "pink"))
+        if hasattr(self, "calendar"):
+            self.calendar.set_theme(t)
         for b in getattr(self, "tab_buttons", []):
             b.style().unpolish(b)
             b.style().polish(b)
@@ -1142,7 +1514,8 @@ class NoteWidget(QWidget):
         self.state["opacity"] = int(self.opacity.value())
         self.state["always_on_top"] = bool(self.btn_pin.isChecked())
         self.state["rolled"] = bool(self._rolled)
-        self.state["tab"] = ["memo", "todo", "dday"][self.stack.currentIndex()]
+        self.state.setdefault("calendar_notes", {})
+        self.state["tab"] = ["memo", "todo", "cal", "dday"][self.stack.currentIndex()]
         self.state.setdefault("memo", {})
         self.state["memo"]["text"] = self.memo.toPlainText()
         self.state["memo"]["font_size"] = int(self.state["memo"].get("font_size", 13))
@@ -1320,9 +1693,9 @@ class NoteWidget(QWidget):
             self.body.setVisible(False)
             self.resize(self.width(), self.HEADER_H + 44)
         else:
-            self.setMinimumSize(330, 320)
+            self.setMinimumSize(MIN_W, MIN_H)
             self.body.setVisible(True)
-            self.resize(self.width(), max(self._normal_h, 320))
+            self.resize(self.width(), max(self._normal_h, MIN_H))
         self.btn_roll.setIcon(icon_chevron(RED, up=on))
         if save:
             self._touch(immediate=True)
@@ -1410,7 +1783,7 @@ class App:
     def _new_state() -> dict:
         return {
             "id": uuid.uuid4().hex[:10],
-            "title": "몬치치 메모지",
+            "title": DEFAULT_TITLE,
             "geometry": None,
             "opacity": 100,
             "always_on_top": True,
@@ -1423,6 +1796,9 @@ class App:
             },
             "todos": [],
             "ddays": [],
+            "calendar_notes": {},
+            "cal_month": "",
+            "cal_date": "",
         }
 
     def _spawn(self, state: dict) -> NoteWidget:

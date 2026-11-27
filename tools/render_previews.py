@@ -15,6 +15,7 @@ os.environ.setdefault("APPDATA", os.path.join(ROOT, ".preview_appdata"))
 os.makedirs(os.environ["APPDATA"], exist_ok=True)
 
 import json  # noqa: E402
+from datetime import date  # noqa: E402
 
 from PIL import Image, ImageDraw, ImageFilter, ImageFont  # noqa: E402
 
@@ -71,6 +72,17 @@ DDAYS = [
     ("크리스마스", "2026-12-25", "09:00"),
 ]
 
+CAL_NOTES = {
+    "2026-11-03": "겨울 다이어리 표지 1차 시안",
+    "2026-11-07": "주말 · 스티커 낱장 정리",
+    "2026-11-12": "12월 일정표 초안",
+    "2026-11-18": "텀블러 재고 확인",
+    "2026-11-24": "다이어리 표지 색감 점검",
+    "2026-11-27": "겨울 다이어리 스티커 마무리\n저녁 7시 표지 시안 정리",
+    "2026-11-30": "12월 다이어리 표지 마감",
+}
+CAL_PICK = "2026-11-27"
+
 
 def todos_state(todos):
     return [{"id": f"t{i}", "text": t, "done": d} for i, (t, d) in enumerate(todos)]
@@ -83,10 +95,11 @@ def ddays_state(ddays):
     ]
 
 
-def seed_state(theme="pink", tab="memo", text=MEMO_TEXT, todos=None, ddays=None, opacity=100):
+def seed_state(theme="pink", tab="memo", text=MEMO_TEXT, todos=None, ddays=None,
+               opacity=100, cal_notes=None, cal_date=None):
     return {
         "id": "preview-" + theme + tab,
-        "title": "몬치치 메모지",
+        "title": "yooyoomemo",
         "geometry": None,
         "opacity": opacity,
         "always_on_top": True,
@@ -96,6 +109,9 @@ def seed_state(theme="pink", tab="memo", text=MEMO_TEXT, todos=None, ddays=None,
         "memo": {"text": text, "font_size": 12},
         "todos": todos_state(todos or []),
         "ddays": ddays_state(ddays or []),
+        "calendar_notes": dict(cal_notes or {}),
+        "cal_month": "2026-11",
+        "cal_date": cal_date or CAL_PICK,
     }
 
 
@@ -108,7 +124,8 @@ app = app_main.App(["render"])
 ctrl = app.notes[0]
 
 
-def prep(w, theme=None, tab=None, text=None, todos=None, ddays=None, size=(404, 566), opacity=100):
+def prep(w, theme=None, tab=None, text=None, todos=None, ddays=None, cal_notes=None,
+         cal_date=None, size=(404, 566), opacity=100):
     if theme:
         w.state["theme"] = theme
         w._apply_theme(save=False)
@@ -121,9 +138,15 @@ def prep(w, theme=None, tab=None, text=None, todos=None, ddays=None, size=(404, 
     if ddays is not None:
         w.state["ddays"] = ddays_state(ddays)
         w._rebuild_ddays()
+    if cal_notes is not None:
+        w.state["calendar_notes"] = dict(cal_notes)
+        w.calendar._notes = w.state["calendar_notes"]
+        w.calendar.refresh_month()
+    if cal_date:
+        w.calendar.select_date(date.fromisoformat(cal_date), notify=False)
     w.resize(*size)
     if tab:
-        idx = {"memo": 0, "todo": 1, "dday": 2}[tab]
+        idx = {"memo": 0, "todo": 1, "cal": 2, "dday": 3}[tab]
         w.tab_buttons[idx].setChecked(True)
         w.stack.setCurrentIndex(idx)
     w.setWindowOpacity(opacity / 100.0)
@@ -219,7 +242,7 @@ def scene_memo():
     d = ImageDraw.Draw(bg)
     d.text((72, 52), "MONCHHICHI   ALL-IN-ONE   MEMO", font=font(13, "Bold"), fill=PINK_SOFT)
     d.text((72, 74), "몬치치 올인원 메모지", font=font(36, "Bold"), fill=INK)
-    d.text((74, 128), "베비치치 · 윈도우 데스크톱 위젯  ·  메모 / 할 일 / 디데이", font=font(17), fill=MUTED)
+    d.text((74, 128), "베비치치 · 윈도우 데스크톱 위젯  ·  메모 / 할 일 / 캘린더 / 디데이", font=font(17), fill=MUTED)
 
     memo = prep(ctrl, theme="pink", tab="memo", text=MEMO_TEXT, size=(404, 566))
     img = grab(memo)
@@ -237,9 +260,9 @@ def scene_memo():
     items = [
         ("메모", "글자 크기 조절 · 테마 3종 · 복사 / 붙여넣기"),
         ("할 일", "체크하면 취소선 · 완료 진행률 표시"),
+        ("캘린더", "월간 달력 · 날짜 클릭 메모 · 하트 표시"),
         ("디데이", "D-Day 자동 계산 · 시간 알림 팝업"),
-        ("위젯", "드래그 이동 · 우하단 크기 조절 · 접기"),
-        ("투명도", "60~100% 슬라이더 · 항상 위 고정"),
+        ("위젯", "드래그 이동 · 크기 조절 · 접기 · 투명도"),
         ("자동 저장", "data.json · 750ms 디바운스 + 즉시 저장"),
         ("트레이", "더블클릭 복원 · 새 메모 · 종료"),
     ]
@@ -261,7 +284,7 @@ def scene_memo():
         cx += 148
     bg.alpha_composite(card, (630, 158))
 
-    pill(bg, (92, 786), "① 기본 메모 모드 · 베이비핑크 테마", f=font(17, "Bold"))
+    pill(bg, (92, 786), "① 기본 메모 모드 · 베이비핑크 테마 · 4탭", f=font(17, "Bold"))
     bg.convert("RGB").save(os.path.join(OUT, "preview_memo_mode.png"))
     print("saved preview_memo_mode.png")
 
@@ -273,14 +296,14 @@ def scene_checklist():
     W, H = 1200, 850
     bg = wallpaper(W, H, bottom="F7D3DD").convert("RGBA")
     d = ImageDraw.Draw(bg)
-    d.text((72, 50), "CHECKLIST   ·   THEME   ·   OPACITY", font=font(13, "Bold"), fill=PINK_SOFT)
-    d.text((72, 72), "할 일은 체크하면 취소선, 테마와 투명도는 바로 전환", font=font(30, "Bold"), fill=INK)
+    d.text((72, 50), "CHECKLIST   ·   CALENDAR   ·   THEME", font=font(13, "Bold"), fill=PINK_SOFT)
+    d.text((72, 72), "할 일은 체크해서, 일정은 달력에 날짜별로", font=font(30, "Bold"), fill=INK)
 
     w1 = prep(ctrl, theme="pink", tab="todo", todos=TODOS, size=(404, 566))
     img1 = grab(w1)
     paste_shadowed(bg, img1, (92, 158), radius=30, blur=28, alpha=100, offset=(0, 18), scale=1.05)
 
-    st = seed_state(theme="white", tab="todo", todos=TODOS, opacity=85)
+    st = seed_state(theme="white", tab="cal", todos=TODOS, opacity=85, cal_notes=CAL_NOTES)
     w2 = app_main.NoteWidget(st, app.store, app)
     w2.resize(404, 566)
     w2.setWindowOpacity(0.85)
@@ -291,7 +314,7 @@ def scene_checklist():
 
     for x, title, sub in (
         (92, "베이비핑크 · 할 일 모드", "5개 중 3개 완료 · 취소선 표시"),
-        (656, "스노우화이트 · 투명도 85%", "바탕화면이 은은하게 비쳐 보여요"),
+        (656, "스노우화이트 · 캘린더 모드", "날짜 클릭 → 메모 저장 · 하트 표시"),
     ):
         cw = 424
         d.rounded_rectangle([x, 782, x + cw, 834], radius=26, fill=(255, 255, 255, 236),

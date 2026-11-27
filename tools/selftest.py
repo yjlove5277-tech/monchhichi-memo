@@ -29,6 +29,8 @@ app = m.App(["selftest"])
 ctrl = app.notes[0]
 check("앱 시작 · 메모 창 1개", len(app.notes) == 1)
 check("기본 테마 = 베이비핑크", ctrl.state["theme"] == "pink")
+check("헤더 이름 = yooyoomemo", ctrl.title.text() == "yooyoomemo", ctrl.title.text())
+check("버전 1.1.0", m.VERSION == "1.1.0", m.VERSION)
 check("기본 탭 = 메모", ctrl.stack.currentIndex() == 0)
 check("창 크기 404x566", (ctrl.width(), ctrl.height()) == (404, 566), str(ctrl.size()))
 
@@ -79,6 +81,77 @@ check("알림 중복 방지", ctrl.check_alarms() is None)
 dday_txt = [lab.text() for lab in ctrl.dday_holder.findChildren(m.QLabel) if lab.text().startswith("D-")]
 check("D-DAY 표기", "D-DAY" in dday_txt and "D-34" in dday_txt or "D-34" in dday_txt, str(dday_txt))
 
+# --- 캘린더 (v1.1.0) ---
+from datetime import date as _date, timedelta as _td  # noqa: E402
+
+labels = [b.text() for b in ctrl.tab_buttons]
+check("탭 4개 · 메모/할 일/캘린더/디데이", labels == ["메모", "할 일", "캘린더", "디데이"], str(labels))
+check("스택 페이지 4개", ctrl.stack.count() == 4, str(ctrl.stack.count()))
+
+days = m.build_month_days(2026, 11)
+check("달력 42칸(6주)", len(days) == 42, str(len(days)))
+check("달력 첫 칸 = 일요일", days[0].weekday() == 6, str(days[0]))
+check("2026-11 시작 정렬", days[0] == _date(2026, 11, 1), str(days[0]))
+check("월 이동 12→1월", m.shift_month(2026, 12, 1) == (2027, 1))
+check("월 이동 1→12월", m.shift_month(2026, 1, -1) == (2025, 12))
+
+ctrl._switch_tab(2)
+app.qapp.processEvents()
+cal = ctrl.calendar
+check("캘린더 탭 전환", ctrl.stack.currentIndex() == 2 and ctrl.state["tab"] == "cal")
+today = _date.today()
+check("이번 달 표시", cal.month_label.text() == f"{today.year}년 {today.month}월", cal.month_label.text())
+check("달력 칸 42개 렌더", len(cal._cells) == 42 and all(c.day is not None for c in cal._cells))
+today_cell = [c for c in cal._cells if c.day == today and c.in_month]
+check("오늘 날짜 강조", bool(today_cell) and today_cell[0].is_today is True)
+check("요일 머리글 7개", len([w for w in cal.findChildren(m.QLabel) if w.objectName() == "calWeekday"]) == 7)
+
+cal.select_date(_date(2026, 11, 15))
+app.qapp.processEvents()
+check("날짜 선택 라벨", cal.date_label.text() == "11월 15일 (일)", cal.date_label.text())
+check("선택 날짜 = 2026-11-15", cal.selected.isoformat() == "2026-11-15")
+cal.note.setPlainText("치과 예약 15시")
+app.qapp.processEvents()
+check("날짜 메모 저장", ctrl.state["calendar_notes"].get("2026-11-15") == "치과 예약 15시")
+cell15 = [c for c in cal._cells if c.day == _date(2026, 11, 15)][0]
+check("메모 있는 날 하트 표시", cell15.has_note is True)
+cal.note.clear()
+app.qapp.processEvents()
+check("메모 지우면 기록 삭제", "2026-11-15" not in ctrl.state["calendar_notes"])
+check("하트도 사라짐", cell15.has_note is False)
+
+cal.select_date(_date(2026, 11, 3))
+cal.note.setPlainText("겨울 다이어리 마감")
+app.qapp.processEvents()
+cal.shift(1)
+app.qapp.processEvents()
+check("다음 달 이동", cal.month_label.text() == "2026년 12월", cal.month_label.text())
+check("월 이동 후 1일 선택", cal.selected.isoformat() == "2026-12-01", cal.selected.isoformat())
+cal.shift(-1)
+app.qapp.processEvents()
+check("이전 달 복귀", cal.month_label.text() == "2026년 11월", cal.month_label.text())
+cal.go_today()
+app.qapp.processEvents()
+check("오늘로 이동", cal.selected == today and cal.month_label.text() == f"{today.year}년 {today.month}월")
+
+cal.select_date(_date(2026, 11, 3))
+app.qapp.processEvents()
+check("저장된 메모 다시 불러오기", cal.note.toPlainText() == "겨울 다이어리 마감", cal.note.toPlainText())
+
+cell = [c for c in cal._cells if c.day == _date(2026, 11, 20)][0]
+cell.clicked.emit(_date(2026, 11, 20))
+app.qapp.processEvents()
+check("칸 클릭 → 날짜 선택", cal.selected.isoformat() == "2026-11-20")
+
+cal.select_date(_date(2026, 12, 31))
+app.qapp.processEvents()
+check("다른 달 날짜 선택 시 월 전환", cal.month_label.text() == "2026년 12월", cal.month_label.text())
+cal.go_today()
+
+src = open(os.path.join(ROOT, "main.py"), encoding="utf-8").read()
+banned = [w for w in ("꽃별반", "유진", "미현") if w in src]
+check("개인 문구 없음", not banned, str(banned))
+
 # --- 투명도 / 핀 / 롤업 ---
 ctrl.opacity.setValue(75)
 app.qapp.processEvents()
@@ -105,6 +178,8 @@ check("data.json 생성", os.path.exists(data_path), data_path)
 check("저장된 노트 1개", len(saved["notes"]) == 1)
 check("저장된 할 일 2개", len(saved["notes"][0]["todos"]) == 2, str(len(saved["notes"][0]["todos"])))
 check("저장된 테마", saved["notes"][0]["theme"] == "pink")
+check("달력 메모 저장됨", saved["notes"][0]["calendar_notes"].get("2026-11-03") == "겨울 다이어리 마감",
+      str(saved["notes"][0].get("calendar_notes")))
 
 # 새 앱 인스턴스로 복원
 ctrl2_store = m.Store(data_path)
