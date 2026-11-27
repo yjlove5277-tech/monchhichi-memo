@@ -6,3 +6,4 @@ dist/
 .preview_appdata/
 .preview_cache/
 .venv/
+dist_exe/
